@@ -5,7 +5,7 @@ set -euo pipefail
 # Inputs via env: DEFAULT_BRANCH
 # Outputs to $GITHUB_OUTPUT: has_security_changes, security_files
 
-SECURITY_FILES=$(git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- \
+if ! SECURITY_FILES=$(git diff --name-only "refs/remotes/origin/${DEFAULT_BRANCH}...HEAD" -- \
   'action.yml' \
   'action.yaml' \
   'Dockerfile' \
@@ -15,7 +15,11 @@ SECURITY_FILES=$(git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- \
   '*.sh' \
   'dist/' \
   'node_modules/' \
-|| true)
+  'FORK_MANIFEST.json'); then
+  # Fail closed: an empty list from a failed diff must not read as "no security changes".
+  echo "::error::Could not diff refs/remotes/origin/${DEFAULT_BRANCH}...HEAD to detect security-relevant changes."
+  exit 1
+fi
 
 if [ -n "${SECURITY_FILES}" ]; then
   echo "has_security_changes=true" >> "$GITHUB_OUTPUT"

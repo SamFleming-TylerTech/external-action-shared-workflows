@@ -74,6 +74,7 @@ jobs:
       - name: Verify upstream repo identity
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
           UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
           UPSTREAM_REPO: ${{ inputs.upstream_repo }}
         run: .shared-workflows/scripts/sync-upstream/verify-upstream-identity.sh
@@ -162,7 +163,7 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
         run: |
-          DIFF_STATS=$(git diff --stat "origin/${DEFAULT_BRANCH}...HEAD")
+          DIFF_STATS=$(git diff --stat "refs/remotes/origin/${DEFAULT_BRANCH}...HEAD")
           DELIMITER="DIFF_$(head -c 16 /dev/urandom | xxd -p)"
           echo "diff_stats<<${DELIMITER}" >> "$GITHUB_OUTPUT"
           echo "${DIFF_STATS}" >> "$GITHUB_OUTPUT"
