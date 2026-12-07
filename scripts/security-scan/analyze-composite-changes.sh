@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# count_run_lines <content>: print the number of lines with a `run:` key,
+# always as exactly one integer. grep -c prints its count (0 included) and
+# exits 1 when nothing matches, so `|| true` only absorbs that status;
+# `|| echo 0` would print a second 0. Empty content counts as 0.
+count_run_lines() {
+  local n
+  n=$(printf '%s\n' "$1" | grep -c '[[:space:]]run:' || true)
+  if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+    echo "::error::Could not count run: lines (grep -c returned '${n}')." >&2
+    return 1
+  fi
+  printf '%s\n' "${n}"
+}
+
 ACTION_DIFF=$(git diff "${BASE_SHA}...${HEAD_SHA}" -- 'action.yml' 'action.yaml' || true)
 
 if [ -z "${ACTION_DIFF}" ]; then
@@ -44,10 +58,13 @@ if [ "${ADDED_USES:-None}" != "None" ] && [ "${REMOVED_USES:-None}" != "None" ];
       removed_name=$(echo "${removed_line}" | sed -n 's/.*uses:[[:space:]]*\([a-zA-Z0-9._/-]*\)@.*/\1/p')
       removed_ref=$(echo "${removed_line}" | sed -n 's/.*@\([^[:space:]]*\).*/\1/p')
       if [ "${added_name}" = "${removed_name}" ] && [ "${added_ref}" != "${removed_ref}" ]; then
-        CHANGED_REFS=$(printf '%s%s: %s -> %s\n' "${CHANGED_REFS}" "${added_name}" "${removed_ref}" "${added_ref}")
+        # Append with an explicit newline: $(...) strips trailing newlines, which
+        # used to glue the second and later entries onto the previous line.
+        CHANGED_REFS="${CHANGED_REFS}${added_name}: ${removed_ref} -> ${added_ref}"$'\n'
       fi
     done <<< "${REMOVED_USES}"
   done <<< "${ADDED_USES}"
+  CHANGED_REFS="${CHANGED_REFS%$'\n'}"
 fi
 DELIMITER_CR="CREF_$(head -c 8 /dev/urandom | xxd -p)"
 echo "changed_refs<<${DELIMITER_CR}" >> "$GITHUB_OUTPUT"
@@ -69,8 +86,8 @@ for af in action.yml action.yaml; do
   NEW_CONTENT=$(git show "${HEAD_SHA}:${af}" 2>/dev/null || true)
   [ -z "${OLD_CONTENT}" ] && [ -z "${NEW_CONTENT}" ] && continue
 
-  OLD_RUN_COUNT=$(printf '%s\n' "${OLD_CONTENT}" | grep -c '[[:space:]]run:' || echo "0")
-  NEW_RUN_COUNT=$(printf '%s\n' "${NEW_CONTENT}" | grep -c '[[:space:]]run:' || echo "0")
+  OLD_RUN_COUNT=$(count_run_lines "${OLD_CONTENT}")
+  NEW_RUN_COUNT=$(count_run_lines "${NEW_CONTENT}")
 
   if [ "${OLD_RUN_COUNT}" -eq 0 ] && [ "${NEW_RUN_COUNT}" -eq 0 ]; then
     RUN_MOD_SUMMARY="No run: blocks in ${af}"
@@ -98,6 +115,8 @@ for af in action.yml action.yaml; do
   fi
   break
 done
+# Single-line key=value is safe here: RUN_MOD_SUMMARY is built only from fixed
+# text, the file name and integers (run counts, wc -l, arithmetic).
 echo "run_mod_summary=${RUN_MOD_SUMMARY}" >> "$GITHUB_OUTPUT"
 
 # Detect unpinned uses: references (not using 40 or 64-char SHA)
