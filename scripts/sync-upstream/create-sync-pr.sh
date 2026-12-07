@@ -5,6 +5,7 @@ set -euo pipefail
 # Inputs via env: GH_TOKEN (already set), REPO, DEFAULT_BRANCH,
 #   UPSTREAM_OWNER, UPSTREAM_REPO, DIFF_STATS, SECURITY_FILES,
 #   HAS_SECURITY_CHANGES, CURRENT_SHA, UPSTREAM_SHA
+# Optional env: RUNNER_TEMP (directory for the PR body file, default /tmp)
 # Outputs to $GITHUB_OUTPUT: pr_created, pr_number
 
 EXISTING_PR=$(gh pr list \
@@ -22,8 +23,23 @@ if [ -n "${EXISTING_PR}" ]; then
   exit 0
 fi
 
-cat > /tmp/pr_body.md << PR_BODY
+# Compare link only for two distinct valid SHAs: when already in sync with no
+# merge base, CURRENT_SHA can equal UPSTREAM_SHA and the link would read X...X.
+SHA_RE='^[0-9a-f]{40}$'
+COMPARE_SECTION=""
+if [[ "${CURRENT_SHA:-}" =~ ${SHA_RE} ]] && [[ "${UPSTREAM_SHA:-}" =~ ${SHA_RE} ]] \
+   && [ "${CURRENT_SHA}" != "${UPSTREAM_SHA}" ]; then
+  COMPARE_SECTION="### Upstream Comparison
+
+[\`${CURRENT_SHA}...${UPSTREAM_SHA}\`](https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/compare/${CURRENT_SHA}...${UPSTREAM_SHA})
+"
+fi
+
+BODY_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/pr_body.XXXXXX")"
+cat > "${BODY_FILE}" << PR_BODY
 ## Upstream Sync
+
+> **Merge this PR with "Create a merge commit".** Squash or rebase merges rewrite the upstream commits, so every later sync PR would re-show (and re-apply) all previously merged upstream changes and break tracking for the next sync.
 
 Syncing changes from [\`${UPSTREAM_OWNER}/${UPSTREAM_REPO}@${DEFAULT_BRANCH}\`](https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}).
 
@@ -39,12 +55,10 @@ ${DIFF_STATS}
 ${SECURITY_FILES}
 \`\`\`
 
-### Upstream Comparison
-
-[\`${CURRENT_SHA}...${UPSTREAM_SHA}\`](https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/compare/${CURRENT_SHA}...${UPSTREAM_SHA})
-
+${COMPARE_SECTION}
 ### Review Checklist
 
+- [ ] Merge with **"Create a merge commit"** (not squash or rebase)
 - [ ] Check \`action.yml\` / \`action.yaml\` for unexpected changes
 - [ ] Check for new or modified dependencies
 - [ ] Check for obfuscated or minified code changes
@@ -70,7 +84,7 @@ PR_URL=$(gh pr create \
   --head upstream-tracking \
   --title "chore: sync upstream ${UPSTREAM_OWNER}/${UPSTREAM_REPO}" \
   --label "${LABELS}" \
-  --body-file /tmp/pr_body.md)
+  --body-file "${BODY_FILE}")
 
 PR_NUM=$(echo "${PR_URL}" | grep -oE '[0-9]+$')
 echo "pr_created=true" >> "$GITHUB_OUTPUT"

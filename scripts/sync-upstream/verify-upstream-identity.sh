@@ -6,17 +6,22 @@ set -euo pipefail
 # ref refs/remotes/origin/${DEFAULT_BRANCH}, never from the working tree (the
 # checked-out upstream-tracking branch is a pure upstream mirror) and never via
 # the short name origin/${DEFAULT_BRANCH}, which a tag of that name would shadow.
-# Inputs via env: GH_TOKEN (already set), DEFAULT_BRANCH, UPSTREAM_OWNER, UPSTREAM_REPO
+# Also reads the sync baseline: sync.baseline_sha (schema 1.3), falling back to
+# the legacy sync.last_synced_sha. The baseline is a fixed bootstrap commit; the
+# workflow never writes the manifest. Missing or malformed baseline fails closed.
+# Inputs via env: GH_TOKEN (already set), DEFAULT_BRANCH, UPSTREAM_OWNER, UPSTREAM_REPO, GITHUB_OUTPUT
 # Optional env: VERIFY_RETRY_DELAY (seconds before retrying a non-404 API failure, default 5)
+# Outputs to $GITHUB_OUTPUT (only on success): baseline_sha
 
 NAME_RE='^[A-Za-z0-9._-]+$'
+SHA_RE='^[0-9a-f]{40}$'
 
 # Strip anything that could break out of a workflow command line.
 sanitize() {
   printf '%s' "$1" | tr -cd '[:alnum:] ._/:()-' | cut -c1-200
 }
 
-for var in DEFAULT_BRANCH UPSTREAM_OWNER UPSTREAM_REPO; do
+for var in DEFAULT_BRANCH UPSTREAM_OWNER UPSTREAM_REPO GITHUB_OUTPUT; do
   if [ -z "${!var:-}" ]; then
     echo "::error::Required environment variable ${var} is not set."
     exit 1
@@ -73,12 +78,6 @@ if [ -z "${SCHEMA_VER}" ]; then
   echo "::warning::FORK_MANIFEST.json missing schema_version"
 fi
 
-LAST_SHA=$(jq -r '.sync.last_synced_sha? // empty' "${MANIFEST}")
-if [ -n "${LAST_SHA}" ] && ! [[ "${LAST_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "::error::FORK_MANIFEST.json has invalid last_synced_sha: '$(sanitize "${LAST_SHA}")'. Manual correction required."
-  exit 1
-fi
-
 # The manifest must describe the same upstream the workflow was asked to sync
 # (GitHub owner/repo names are case-insensitive).
 MANIFEST_OWNER=$(jq -r '.upstream.owner // empty' "${MANIFEST}")
@@ -96,6 +95,27 @@ EXPECTED_ID=$(jq -r '.upstream.repo_id // empty' "${MANIFEST}")
 if ! [[ "${EXPECTED_ID}" =~ ^[1-9][0-9]*$ ]]; then
   echo "::error::FORK_MANIFEST.json upstream.repo_id is missing or not a positive integer: '$(sanitize "${EXPECTED_ID}")'."
   exit 1
+fi
+
+# Sync baseline: prefer sync.baseline_sha; a null/absent value falls back to the
+# legacy sync.last_synced_sha. Any present value must be a 40-char lowercase SHA.
+BASELINE_FIELD=$(jq -r '
+  if (.sync | type) != "object" then ""
+  elif .sync.baseline_sha != null then "baseline_sha"
+  elif .sync.last_synced_sha != null then "last_synced_sha"
+  else "" end' "${MANIFEST}")
+if [ -z "${BASELINE_FIELD}" ]; then
+  echo "::error::FORK_MANIFEST.json has neither sync.baseline_sha nor legacy sync.last_synced_sha. The sync baseline cannot be verified; add sync.baseline_sha (schema 1.3) on the fork default branch."
+  exit 1
+fi
+BASELINE_SHA=$(jq -r --arg f "${BASELINE_FIELD}" \
+  '.sync[$f] | if type == "string" then . else tojson end' "${MANIFEST}")
+if ! [[ "${BASELINE_SHA}" =~ ${SHA_RE} ]]; then
+  echo "::error::FORK_MANIFEST.json has invalid ${BASELINE_FIELD}: '$(sanitize "${BASELINE_SHA}")'. Manual correction required."
+  exit 1
+fi
+if [ "${BASELINE_FIELD}" = "last_synced_sha" ]; then
+  echo "Using legacy sync.last_synced_sha as the sync baseline (consider renaming it to sync.baseline_sha)."
 fi
 
 # Look up the live upstream repo ID; retry once on non-404 failures.
@@ -134,3 +154,5 @@ if [ "${ACTUAL_ID}" != "${EXPECTED_ID}" ]; then
 fi
 
 echo "Upstream repo identity verified (ID: ${ACTUAL_ID})"
+echo "Sync baseline: ${BASELINE_SHA} (sync.${BASELINE_FIELD})"
+echo "baseline_sha=${BASELINE_SHA}" >> "${GITHUB_OUTPUT}"

@@ -34,6 +34,7 @@ jobs:
       in_sync: ${{ steps.compare.outputs.in_sync }}
       merge_success: ${{ steps.merge.outputs.merge_success }}
       has_security_changes: ${{ steps.security.outputs.has_security_changes }}
+      needs_pr: ${{ steps.needs-pr.outputs.needs_pr }}
     steps:
       - name: Checkout fork
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -42,6 +43,7 @@ jobs:
           ref: refs/heads/upstream-tracking
 
       - name: Verify reusable workflow identity
+        id: workflow-identity
         env:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -53,6 +55,7 @@ jobs:
           echo "Shared scripts: ${WORKFLOW_REPOSITORY}@${WORKFLOW_SHA}"
 
       - name: Checkout shared-workflows scripts
+        id: shared-scripts
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           repository: ${{ job.workflow_repository }}
@@ -67,11 +70,13 @@ jobs:
         run: git remote add upstream "https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}.git"
 
       - name: Fetch upstream default branch
+        id: fetch
         env:
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
         run: git fetch --no-tags upstream "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/upstream/${DEFAULT_BRANCH}"
 
       - name: Verify upstream repo identity
+        id: identity
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
@@ -102,10 +107,18 @@ jobs:
             echo "in_sync=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check sync baseline (pre-merge)
+        id: baseline-pre
+        env:
+          BASELINE_SHA: ${{ steps.identity.outputs.baseline_sha }}
+          TRACKING_REF: refs/heads/upstream-tracking
+        run: .shared-workflows/scripts/sync-upstream/check-baseline.sh pre
+
       - name: Exit early if in sync
         if: steps.compare.outputs.in_sync == 'true'
         run: |
-          echo "Fork is already in sync with upstream. Nothing to do."
+          echo "Fork is already in sync with upstream. Nothing to merge or push;"
+          echo "the baseline, PR, status and stall-issue steps still run."
           exit 0
 
       - name: Attempt fast-forward merge
@@ -131,49 +144,37 @@ jobs:
             echo "merge_success=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Open divergence issue on merge failure
-        if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'false'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        env:
-          UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
-          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
-          DEFAULT_BRANCH: ${{ inputs.default_branch }}
-        with:
-          script: |
-            const script = require('./.shared-workflows/scripts/sync-upstream/create-divergence-issue.js');
-            await script({ github, context });
-
       - name: Fail workflow on divergence
         if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'false'
         run: |
           echo "::error::Upstream divergence detected. Fast-forward merge failed."
           exit 1
 
-      - name: Update FORK_MANIFEST.json
-        if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
-        id: manifest
+      - name: Check sync baseline (post-merge)
+        if: steps.merge.outputs.merge_success == 'true' || steps.compare.outputs.in_sync == 'true'
+        id: baseline-post
         env:
-          UPSTREAM_SHA_RAW: ${{ steps.compare.outputs.upstream_sha }}
-        run: .shared-workflows/scripts/sync-upstream/update-fork-manifest.sh
-
-      - name: Commit manifest update
-        if: steps.manifest.outputs.updated == 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add FORK_MANIFEST.json
-          if git diff --cached --quiet; then
-            echo "No manifest changes to commit."
-          else
-            git commit -m "chore: update sync manifest"
-          fi
+          BASELINE_SHA: ${{ steps.identity.outputs.baseline_sha }}
+          TRACKING_REF: refs/heads/upstream-tracking
+        run: .shared-workflows/scripts/sync-upstream/check-baseline.sh post
 
       - name: Push upstream-tracking
         if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
+        id: push
         run: git push origin HEAD:refs/heads/upstream-tracking
 
+      - name: Check whether a sync PR is needed
+        if: steps.push.outcome == 'success' || steps.compare.outputs.in_sync == 'true'
+        id: needs-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          TRACKING_REF: refs/heads/upstream-tracking
+        run: .shared-workflows/scripts/sync-upstream/check-needs-pr.sh
+
       - name: Generate diff stats
-        if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
+        if: steps.needs-pr.outputs.needs_pr == 'true'
         id: diff
         env:
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
@@ -185,14 +186,14 @@ jobs:
           echo "${DELIMITER}" >> "$GITHUB_OUTPUT"
 
       - name: Check for security-relevant changes
-        if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
+        if: steps.needs-pr.outputs.needs_pr == 'true'
         id: security
         env:
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
         run: .shared-workflows/scripts/sync-upstream/check-security-changes.sh
 
       - name: Create pull request
-        if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
+        if: steps.needs-pr.outputs.needs_pr == 'true'
         id: create-pr
         env:
           GH_TOKEN: ${{ github.token }}
@@ -203,6 +204,50 @@ jobs:
           DIFF_STATS: ${{ steps.diff.outputs.diff_stats }}
           SECURITY_FILES: ${{ steps.security.outputs.security_files }}
           HAS_SECURITY_CHANGES: ${{ steps.security.outputs.has_security_changes }}
-          CURRENT_SHA: ${{ steps.compare.outputs.current_sha }}
+          CURRENT_SHA: ${{ steps.needs-pr.outputs.merge_base || steps.compare.outputs.current_sha }}
           UPSTREAM_SHA: ${{ steps.compare.outputs.upstream_sha }}
         run: .shared-workflows/scripts/sync-upstream/create-sync-pr.sh
+
+      - name: Collect sync status
+        if: always() && steps.workflow-identity.outcome == 'success' && steps.shared-scripts.outcome == 'success'
+        id: status
+        continue-on-error: true
+        env:
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          JOB_STATUS: ${{ job.status }}
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
+          IDENTITY_OUTCOME: ${{ steps.identity.outcome }}
+          BASELINE_PRE_OUTCOME: ${{ steps.baseline-pre.outcome }}
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
+          MERGE_SUCCESS: ${{ steps.merge.outputs.merge_success }}
+          BASELINE_POST_OUTCOME: ${{ steps.baseline-post.outcome }}
+          PUSH_OUTCOME: ${{ steps.push.outcome }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+          NEEDS_PR: ${{ steps.needs-pr.outputs.needs_pr }}
+          MERGED_PR: ${{ steps.needs-pr.outputs.merged_pr }}
+          NEEDS_PR_TRACKING_SHA: ${{ steps.needs-pr.outputs.tracking_sha }}
+        run: .shared-workflows/scripts/sync-upstream/collect-sync-status.sh
+
+      # Deliberately no continue-on-error: if the stall alert cannot be written
+      # (API or permission error), the run must fail loudly rather than go green.
+      - name: Update sync-stalled issue
+        if: always() && steps.workflow-identity.outcome == 'success' && steps.shared-scripts.outcome == 'success'
+        id: stall-issue
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          JOB_STATUS: ${{ job.status }}
+          SYNC_REASON: ${{ steps.status.outputs.reason }}
+          TRACKING_SHA: ${{ steps.status.outputs.tracking_sha }}
+          UPSTREAM_SHA: ${{ steps.status.outputs.upstream_sha }}
+          COMMITS_BEHIND: ${{ steps.status.outputs.commits_behind }}
+          OLDEST_UNSYNCED_DATE: ${{ steps.status.outputs.oldest_unsynced_date }}
+          NEEDS_PR: ${{ steps.needs-pr.outputs.needs_pr }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+        with:
+          script: |
+            const script = require('./.shared-workflows/scripts/sync-upstream/sync-stalled-issue.js');
+            await script({ github, context, core });

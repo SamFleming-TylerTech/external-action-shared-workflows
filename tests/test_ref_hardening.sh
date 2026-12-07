@@ -153,6 +153,22 @@ GUARD_FILES=("${SYNC_WORKFLOW}" "${SCAN_WORKFLOW}")
 for f in "${REPO_ROOT}"/scripts/sync-upstream/* "${REPO_ROOT}"/scripts/security-scan/*; do
   [ -f "${f}" ] && GUARD_FILES+=("${f}")
 done
+# Sync-progress scripts must be covered explicitly, so a rename or move cannot
+# silently drop them from the guard.
+REQUIRED_GUARD_FILES=(
+  "${REPO_ROOT}/scripts/sync-upstream/check-baseline.sh"
+  "${REPO_ROOT}/scripts/sync-upstream/check-needs-pr.sh"
+  "${REPO_ROOT}/scripts/sync-upstream/collect-sync-status.sh"
+  "${REPO_ROOT}/scripts/sync-upstream/sync-stalled-issue.js"
+  "${REPO_ROOT}/scripts/sync-upstream/verify-upstream-identity.sh"
+)
+for f in "${REQUIRED_GUARD_FILES[@]}"; do
+  FOUND=1
+  for g in "${GUARD_FILES[@]}"; do
+    if [ "${g}" = "${f}" ]; then FOUND=0; fi
+  done
+  record "static guard covers ${f#"${REPO_ROOT}"/}" "${FOUND}" "file missing from the guard list"
+done
 GUARD_OUT="$(guard_scan "${GUARD_FILES[@]}")"
 check "no short remote-tracking refs in workflows/scripts (${#GUARD_FILES[@]} files)" \
   "offending lines: ${GUARD_OUT//$'\n'/ | }" [ -z "${GUARD_OUT}" ]
@@ -250,14 +266,14 @@ else
 fi
 
 # run_step <name> <dir> [VAR=value]...: runs the extracted step like Actions' default
-# bash shell (bash -e), with host git config isolated.
+# bash shell (bash --noprofile --norc -eo pipefail {0}), with host git config isolated.
 run_step() {
   local step="$1" dir="$2"
   shift 2
   (cd "${dir}" && env HOME="${CASE_DIR}/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.invalid \
     GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.invalid \
-    "$@" bash --noprofile --norc -e "${STEP_DIR}/${step}.sh") > "${CASE_DIR}/${step}.log" 2>&1
+    "$@" bash --noprofile --norc -eo pipefail "${STEP_DIR}/${step}.sh") > "${CASE_DIR}/${step}.log" 2>&1
 }
 
 # Upstream: main U1 -> U2. Fork: main (with manifest) and upstream-tracking at U1,

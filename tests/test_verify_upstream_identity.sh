@@ -21,6 +21,7 @@ TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
 VALID_SHA="0123456789abcdef0123456789abcdef01234567"
+OTHER_SHA="89abcdef0123456789abcdef0123456789abcdef"
 
 # gh stub: records argv (one invocation per line) and behaves per GH_STUB_MODE:
 #   fail404 -> HTTP 404 on stderr, exit 1
@@ -46,10 +47,16 @@ git_local() {
 }
 
 manifest() {
-  # manifest <owner> <repo> <repo_id_json> [last_synced_sha]
-  local owner="$1" repo="$2" repo_id="$3" sha="${4:-${VALID_SHA}}"
-  printf '{"schema_version":"1","upstream":{"owner":"%s","repo":"%s","repo_id":%s},"sync":{"last_synced_sha":"%s"}}' \
-    "${owner}" "${repo}" "${repo_id}" "${sha}"
+  # manifest <owner> <repo> <repo_id_json> [sha] [sync_field]
+  # sync_field defaults to baseline_sha (schema 1.3); pass last_synced_sha for legacy manifests.
+  local owner="$1" repo="$2" repo_id="$3" sha="${4:-${VALID_SHA}}" field="${5:-baseline_sha}"
+  printf '{"schema_version":"1.3","upstream":{"owner":"%s","repo":"%s","repo_id":%s},"sync":{"%s":"%s"}}' \
+    "${owner}" "${repo}" "${repo_id}" "${field}" "${sha}"
+}
+
+# manifest_sync <sync_object_json>: valid acme/widget/12345 manifest with the given sync object.
+manifest_sync() {
+  printf '{"schema_version":"1.3","upstream":{"owner":"acme","repo":"widget","repo_id":12345},"sync":%s}' "$1"
 }
 
 # ---------- fixture builders (operate on CASE_DIR / SEED / CLONE globals) ----------
@@ -60,6 +67,7 @@ new_case() {
   CLONE="${CASE_DIR}/clone"
   mkdir -p "${CASE_DIR}/home" "${CASE_DIR}/runner_temp"
   : > "${CASE_DIR}/gh_argv"
+  : > "${CASE_DIR}/github_output"
   git_local init -q "${SEED}"
   echo "upstream code" > "${SEED}/README.md"
   git_local -C "${SEED}" add README.md
@@ -111,6 +119,7 @@ run_verify() {
     [UPSTREAM_OWNER]="acme"
     [UPSTREAM_REPO]="widget"
     [GH_STUB_MODE]="12345"
+    [GITHUB_OUTPUT]="${CASE_DIR}/github_output"
   )
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -124,7 +133,7 @@ run_verify() {
   for key in "${!envs[@]}"; do
     env_args+=("${key}=${envs[${key}]}")
   done
-  OUTPUT="$(cd "${CLONE}" && env -u DEFAULT_BRANCH -u UPSTREAM_OWNER -u UPSTREAM_REPO \
+  OUTPUT="$(cd "${CLONE}" && env -u DEFAULT_BRANCH -u UPSTREAM_OWNER -u UPSTREAM_REPO -u GITHUB_OUTPUT \
     PATH="${STUB_BIN}:${PATH}" \
     HOME="${CASE_DIR}/home" \
     GIT_CONFIG_GLOBAL=/dev/null \
@@ -315,13 +324,101 @@ simple_case "$(manifest acme widget 12345)"
 run_verify GH_STUB_MODE=99999
 assert_result "ID mismatch" 1 "SECURITY ALERT: Upstream repo ID changed from 12345 to 99999"
 
-simple_case "$(manifest acme widget 12345 not-a-sha)"
+simple_case "$(manifest acme widget 12345 not-a-sha last_synced_sha)"
 run_verify
 assert_result "invalid last_synced_sha" 1 "invalid last_synced_sha"
 
-simple_case '{"upstream":{"owner":"acme","repo":"widget","repo_id":12345}}'
+simple_case "{\"upstream\":{\"owner\":\"acme\",\"repo\":\"widget\",\"repo_id\":12345},\"sync\":{\"baseline_sha\":\"${VALID_SHA}\"}}"
 run_verify
 assert_result "schema_version missing warns but passes" 0 "::warning::FORK_MANIFEST.json missing schema_version"
+
+# ---- sync baseline (sync.baseline_sha, legacy sync.last_synced_sha) ----
+
+# output_has <name> <line>: GITHUB_OUTPUT of the current case contains exactly <line>.
+output_has() {
+  if grep -qxF -- "$2" "${CASE_DIR}/github_output"; then
+    record "$1" 0 ""
+  else
+    record "$1" 1 "GITHUB_OUTPUT: $(tr '\n' '|' < "${CASE_DIR}/github_output")"
+  fi
+}
+output_empty() {
+  if [ ! -s "${CASE_DIR}/github_output" ]; then
+    record "$1" 0 ""
+  else
+    record "$1" 1 "GITHUB_OUTPUT not empty: $(tr '\n' '|' < "${CASE_DIR}/github_output")"
+  fi
+}
+
+simple_case "$(manifest acme widget 12345)"
+run_verify
+assert_result "baseline_sha: identity verified" 0 "Sync baseline: ${VALID_SHA} (sync.baseline_sha)"
+output_has "baseline_sha written to GITHUB_OUTPUT" "baseline_sha=${VALID_SHA}"
+
+simple_case "$(manifest_sync "{\"baseline_sha\":\"${VALID_SHA}\",\"last_synced_sha\":\"${OTHER_SHA}\"}")"
+run_verify
+assert_result "baseline_sha preferred over legacy last_synced_sha" 0 "(sync.baseline_sha)" "${OTHER_SHA}"
+output_has "baseline_sha preferred: GITHUB_OUTPUT has baseline_sha value" "baseline_sha=${VALID_SHA}"
+
+simple_case "$(manifest acme widget 12345 "${OTHER_SHA}" last_synced_sha)"
+run_verify
+assert_result "legacy last_synced_sha fallback" 0 "Using legacy sync.last_synced_sha"
+output_has "legacy fallback: GITHUB_OUTPUT has last_synced_sha value" "baseline_sha=${OTHER_SHA}"
+
+simple_case "$(manifest_sync "{\"baseline_sha\":null,\"last_synced_sha\":\"${OTHER_SHA}\"}")"
+run_verify
+assert_result "null baseline_sha falls back to legacy last_synced_sha" 0 "(sync.last_synced_sha)"
+output_has "null baseline_sha fallback: GITHUB_OUTPUT has legacy value" "baseline_sha=${OTHER_SHA}"
+
+simple_case "$(manifest_sync '{}')"
+run_verify
+assert_result "neither baseline_sha nor last_synced_sha" 1 \
+  "::error::FORK_MANIFEST.json has neither sync.baseline_sha nor legacy sync.last_synced_sha" "identity verified"
+output_empty "neither present: nothing written to GITHUB_OUTPUT"
+
+simple_case '{"schema_version":"1.3","upstream":{"owner":"acme","repo":"widget","repo_id":12345}}'
+run_verify
+assert_result "sync object missing entirely" 1 "has neither sync.baseline_sha nor legacy sync.last_synced_sha"
+
+simple_case '{"schema_version":"1.3","upstream":{"owner":"acme","repo":"widget","repo_id":12345},"sync":"abc"}'
+run_verify
+assert_result "sync is not an object" 1 "has neither sync.baseline_sha nor legacy sync.last_synced_sha"
+
+simple_case "$(manifest_sync "{\"baseline_sha\":\"not-a-sha\",\"last_synced_sha\":\"${OTHER_SHA}\"}")"
+run_verify
+assert_result "invalid baseline_sha fails even with a valid legacy value" 1 "invalid baseline_sha: 'not-a-sha'" "identity verified"
+output_empty "invalid baseline_sha: nothing written to GITHUB_OUTPUT"
+
+simple_case "$(manifest acme widget 12345 "${VALID_SHA^^}")"
+run_verify
+assert_result "uppercase baseline_sha rejected" 1 "invalid baseline_sha"
+
+simple_case "$(manifest acme widget 12345 "${VALID_SHA:0:39}")"
+run_verify
+assert_result "39-char baseline_sha rejected" 1 "invalid baseline_sha"
+
+simple_case "$(manifest_sync '{"baseline_sha":""}')"
+run_verify
+assert_result "empty-string baseline_sha rejected (no legacy fallback)" 1 "invalid baseline_sha: ''"
+
+simple_case "$(manifest_sync '{"baseline_sha":12345}')"
+run_verify
+assert_result "numeric baseline_sha rejected" 1 "invalid baseline_sha: '12345'"
+
+simple_case "$(jq -cn --arg s $'0123456789abcdef0123456789abcdef01234567\n::warning::pwned' \
+  '{schema_version:"1.3",upstream:{owner:"acme",repo:"widget",repo_id:12345},sync:{baseline_sha:$s}}')"
+run_verify
+assert_result "baseline_sha with embedded newline: invalid baseline_sha" 1 "invalid baseline_sha"
+# The newline is stripped, so the injected text can never start a workflow-command line.
+if printf '%s\n' "${OUTPUT}" | grep -q '^::warning::pwned'; then
+  record "baseline_sha with embedded newline cannot inject a workflow command" 1 "a line starts with ::warning::pwned"
+else
+  record "baseline_sha with embedded newline cannot inject a workflow command" 0 ""
+fi
+
+simple_case "$(manifest acme widget 12345)"
+run_verify --unset GITHUB_OUTPUT
+assert_result "GITHUB_OUTPUT unset" 1 "::error::Required environment variable GITHUB_OUTPUT is not set."
 
 # Working-tree manifest on upstream-tracking must be ignored.
 new_case
