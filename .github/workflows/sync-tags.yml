@@ -19,6 +19,17 @@ jobs:
       contents: read
       issues: write
     steps:
+      - name: Verify reusable workflow identity
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ -z "${WORKFLOW_REPOSITORY}" ]] || ! [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::job.workflow_repository or job.workflow_sha is unavailable; refusing to check out shared scripts."
+            exit 1
+          fi
+          echo "Shared scripts: ${WORKFLOW_REPOSITORY}@${WORKFLOW_SHA}"
+
       - name: Checkout shared-workflows scripts
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
