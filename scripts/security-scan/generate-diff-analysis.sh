@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-git fetch origin upstream-tracking "${DEFAULT_BRANCH}"
-BASE_SHA=$(git rev-parse "origin/${DEFAULT_BRANCH}")
-HEAD_SHA=$(git rev-parse origin/upstream-tracking)
+# Fully-qualified refs only: a fork tag named origin/<branch> must not shadow
+# the remote-tracking branches that define the analysed range.
+git fetch --no-tags origin \
+  "+refs/heads/upstream-tracking:refs/remotes/origin/upstream-tracking" \
+  "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+if ! BASE_SHA=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}"); then
+  echo "::error::Could not resolve refs/remotes/origin/${DEFAULT_BRANCH} to a commit."
+  exit 1
+fi
+if ! HEAD_SHA=$(git rev-parse --verify --quiet "refs/remotes/origin/upstream-tracking^{commit}"); then
+  echo "::error::Could not resolve refs/remotes/origin/upstream-tracking to a commit."
+  exit 1
+fi
 
 FILES_CHANGED=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" | wc -l)
 LINES_ADDED=$(git diff --numstat "${BASE_SHA}...${HEAD_SHA}" | awk '{s+=$1} END {print s+0}')

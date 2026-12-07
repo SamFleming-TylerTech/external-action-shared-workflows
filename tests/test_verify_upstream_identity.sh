@@ -208,6 +208,32 @@ simple_case "$(manifest acme widget 12345)"
 run_verify DEFAULT_BRANCH=does-not-exist
 assert_result "default branch ref missing" 1 "'refs/remotes/origin/does-not-exist' does not exist"
 
+# A tag literally named refs/remotes/origin/<branch> satisfies `rev-parse --verify`
+# when the real remote-tracking ref is missing; the script must not fall back to it.
+new_case
+plant_manifest_tag refs/remotes/origin/ghost "$(manifest acme widget 66666)"
+finish_fixture
+FALLBACK_OK=1
+if [ -n "$(git_local -C "${CLONE}" rev-parse --verify --quiet refs/remotes/origin/ghost)" ]; then
+  FALLBACK_OK=0
+fi
+record "fixture: rev-parse --verify refs/remotes/origin/ghost falls back to the planted tag" "${FALLBACK_OK}" \
+  "tag did not resolve; fixture is not exercising the fallback"
+run_verify DEFAULT_BRANCH=ghost GH_STUB_MODE=66666
+assert_result "tag named refs/remotes/origin/<branch> is not used as the default branch" 1 \
+  "'refs/remotes/origin/ghost' does not exist" "identity verified"
+
+simple_case "$(manifest acme widget 12345)"
+run_verify DEFAULT_BRANCH='main~1'
+assert_result "invalid DEFAULT_BRANCH (main~1)" 1 "::error::DEFAULT_BRANCH is not a valid branch name." "identity verified"
+
+new_case
+git_local -C "${SEED}" branch release/v1 main
+commit_file release/v1 FORK_MANIFEST.json "$(manifest acme widget 12345)"
+finish_fixture
+run_verify DEFAULT_BRANCH=release/v1
+assert_result "slashed default branch release/v1 with valid manifest" 0 "identity verified (ID: 12345)"
+
 simple_case "$(manifest acme widget 12345)"
 run_verify --unset DEFAULT_BRANCH
 assert_result "DEFAULT_BRANCH unset" 1 "::error::Required environment variable DEFAULT_BRANCH is not set."

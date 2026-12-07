@@ -39,7 +39,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           fetch-depth: 0
-          ref: upstream-tracking
+          ref: refs/heads/upstream-tracking
 
       - name: Verify reusable workflow identity
         env:
@@ -69,7 +69,7 @@ jobs:
       - name: Fetch upstream default branch
         env:
           DEFAULT_BRANCH: ${{ inputs.default_branch }}
-        run: git fetch upstream "${DEFAULT_BRANCH}"
+        run: git fetch --no-tags upstream "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/upstream/${DEFAULT_BRANCH}"
 
       - name: Verify upstream repo identity
         env:
@@ -86,7 +86,11 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           CURRENT_SHA=$(git rev-parse HEAD)
-          UPSTREAM_SHA=$(git rev-parse "upstream/${DEFAULT_BRANCH}")
+          if ! UPSTREAM_REF_SHA=$(git show-ref --verify --hash "refs/remotes/upstream/${DEFAULT_BRANCH}") \
+             || ! UPSTREAM_SHA=$(git rev-parse --verify --quiet "${UPSTREAM_REF_SHA}^{commit}"); then
+            echo "::error::Could not resolve refs/remotes/upstream/${DEFAULT_BRANCH} to a commit after fetching upstream."
+            exit 1
+          fi
           echo "current_sha=${CURRENT_SHA}" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
 
@@ -108,9 +112,20 @@ jobs:
         if: steps.compare.outputs.in_sync == 'false'
         id: merge
         env:
-          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          UPSTREAM_SHA: ${{ steps.compare.outputs.upstream_sha }}
         run: |
-          if git merge --ff-only "upstream/${DEFAULT_BRANCH}"; then
+          if ! [[ "${UPSTREAM_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Compare step did not produce a valid upstream SHA; refusing to merge."
+            exit 1
+          fi
+          if git merge --ff-only "${UPSTREAM_SHA}"; then
+            # --ff-only also succeeds ("Already up to date") when HEAD already contains
+            # UPSTREAM_SHA, i.e. upstream-tracking carries extra commits. Treat that as
+            # tampering, not divergence.
+            if [ "$(git rev-parse HEAD)" != "${UPSTREAM_SHA}" ]; then
+              echo "::error::upstream-tracking contains commits not in upstream (HEAD $(git rev-parse HEAD) is ahead of ${UPSTREAM_SHA}); refusing to sync."
+              exit 1
+            fi
             echo "merge_success=true" >> "$GITHUB_OUTPUT"
           else
             echo "merge_success=false" >> "$GITHUB_OUTPUT"
@@ -155,7 +170,7 @@ jobs:
 
       - name: Push upstream-tracking
         if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'
-        run: git push origin upstream-tracking
+        run: git push origin HEAD:refs/heads/upstream-tracking
 
       - name: Generate diff stats
         if: steps.compare.outputs.in_sync == 'false' && steps.merge.outputs.merge_success == 'true'

@@ -43,12 +43,15 @@ MANIFEST="$(mktemp "${WORK_DIR}/fork-manifest.XXXXXX")"
 GH_ERR="$(mktemp "${WORK_DIR}/gh-stderr.XXXXXX")"
 trap 'rm -f "${MANIFEST}" "${GH_ERR}"; if [ -n "${CREATED_DIR}" ]; then rm -rf "${CREATED_DIR}"; fi' EXIT
 
-if ! git rev-parse --verify --quiet "${BRANCH_REF}^{commit}" > /dev/null; then
+# show-ref --verify matches only the exact ref; rev-parse would fall back to a
+# tag literally named refs/remotes/origin/<branch> when the real ref is missing.
+if ! BRANCH_SHA=$(git show-ref --verify --hash "${BRANCH_REF}" 2>/dev/null) \
+   || ! git rev-parse --verify --quiet "${BRANCH_SHA}^{commit}" > /dev/null; then
   echo "::error::Fork default branch ref '${BRANCH_REF}' does not exist. Upstream identity cannot be verified."
   exit 1
 fi
 
-if ! git show "${BRANCH_REF}:FORK_MANIFEST.json" > "${MANIFEST}" 2>/dev/null; then
+if ! git show "${BRANCH_SHA}:FORK_MANIFEST.json" > "${MANIFEST}" 2>/dev/null; then
   echo "::error::FORK_MANIFEST.json not found on fork default branch '${BRANCH_REF}'. Upstream identity cannot be verified."
   exit 1
 fi
