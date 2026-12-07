@@ -2,8 +2,12 @@
 set -euo pipefail
 
 # Verify pinned tags in FORK_MANIFEST.json against live fork tag SHAs.
-# Reads FORK_MANIFEST.json and /tmp/ files written by fetch-tags.sh.
+# Reads FORK_MANIFEST.json and the files written by fetch-tags.sh from
+# SYNC_TAGS_TMPDIR (default /tmp).
 # Outputs to $GITHUB_OUTPUT: drift_count, drift_details
+
+SYNC_TAGS_TMPDIR="${SYNC_TAGS_TMPDIR:-/tmp}"
+FORK_TAG_COMMITS="${SYNC_TAGS_TMPDIR}/fork_tag_commits.txt"
 
 DRIFT_COUNT=0
 DRIFT_DETAILS=""
@@ -14,8 +18,10 @@ if [ ! -f FORK_MANIFEST.json ]; then
   exit 0
 fi
 
-# Fail closed: if fork tag data is unavailable, drift detection cannot run
-if [ ! -s /tmp/fork_tag_commits.txt ]; then
+# Fail closed: if fork tag data is unavailable, drift detection cannot run.
+# An empty file is valid (the fork has no tags): every pinned tag is then
+# reported as drift with live=MISSING below.
+if [ ! -f "${FORK_TAG_COMMITS}" ]; then
   echo "::error::Fork tag commit data not available. Cannot perform drift detection."
   exit 1
 fi
@@ -44,7 +50,7 @@ for i in $(seq 0 $((PINNED_COUNT - 1))); do
   fi
 
   # Get live fork tag SHA (deref-first for annotated tags)
-  LIVE_SHA=$(awk -v tag="${TAG}" '$2 == tag {print $1}' /tmp/fork_tag_commits.txt)
+  LIVE_SHA=$(awk -v tag="${TAG}" '$2 == tag {print $1}' "${FORK_TAG_COMMITS}")
 
   if [ -z "${LIVE_SHA}" ]; then
     echo "::warning::Pinned tag ${TAG} not found in fork (may have been deleted)"

@@ -20,6 +20,7 @@ jobs:
       issues: write
     steps:
       - name: Verify reusable workflow identity
+        id: workflow-identity
         env:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -31,6 +32,7 @@ jobs:
           echo "Shared scripts: ${WORKFLOW_REPOSITORY}@${WORKFLOW_SHA}"
 
       - name: Checkout shared-workflows scripts
+        id: scripts
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           repository: ${{ job.workflow_repository }}
@@ -38,8 +40,12 @@ jobs:
           sparse-checkout: scripts
           path: .shared-workflows
 
+      # Upstream and fork are fetched independently: an upstream that is gone,
+      # private, renamed or down fails the job (red) but must not stop the
+      # fork-only checks (manifest drift). Steps that compare the two need both.
       - name: Fetch upstream tags with SHAs
         id: upstream-tags
+        if: ${{ !cancelled() && steps.workflow-identity.outcome == 'success' && steps.scripts.outcome == 'success' }}
         env:
           REMOTE_URL: https://github.com/${{ inputs.upstream_owner }}/${{ inputs.upstream_repo }}.git
           OUTPUT_PREFIX: upstream
@@ -47,6 +53,7 @@ jobs:
 
       - name: Fetch fork tags with SHAs
         id: fork-tags
+        if: ${{ !cancelled() && steps.workflow-identity.outcome == 'success' && steps.scripts.outcome == 'success' }}
         env:
           REMOTE_URL: https://github.com/${{ github.repository }}.git
           OUTPUT_PREFIX: fork
@@ -54,66 +61,28 @@ jobs:
 
       - name: Find new tags
         id: new-tags
-        run: |
-          comm -23 /tmp/upstream_tags.txt /tmp/fork_tags.txt > /tmp/new_tags.txt
-
-          NEW_TAG_COUNT=$(wc -l < /tmp/new_tags.txt)
-          echo "new_tag_count=${NEW_TAG_COUNT}" >> "$GITHUB_OUTPUT"
-          echo "New tags found: ${NEW_TAG_COUNT}"
-          cat /tmp/new_tags.txt
+        if: ${{ !cancelled() && steps.upstream-tags.outcome == 'success' && steps.fork-tags.outcome == 'success' }}
+        run: bash .shared-workflows/scripts/sync-tags/find-new-tags.sh
 
       - name: Detect tag mutations
         id: mutations
+        if: ${{ !cancelled() && steps.upstream-tags.outcome == 'success' && steps.fork-tags.outcome == 'success' }}
         run: bash .shared-workflows/scripts/sync-tags/detect-tag-mutations.sh
 
       - name: Detect tag deletions
         id: deletions
-        run: |
-          # Tags in fork but NOT in upstream (upstream deleted them)
-          comm -13 /tmp/upstream_tags.txt /tmp/fork_tags.txt > /tmp/deleted_upstream_tags.txt
+        if: ${{ !cancelled() && steps.upstream-tags.outcome == 'success' && steps.fork-tags.outcome == 'success' }}
+        run: bash .shared-workflows/scripts/sync-tags/detect-tag-deletions.sh
 
-          # Filter out tags that were never in upstream (fork-only tags like local patches)
-          # We can only detect this if the tag name matches common upstream patterns
-          DELETED_COUNT=$(wc -l < /tmp/deleted_upstream_tags.txt)
-          echo "deletion_count=${DELETED_COUNT}" >> "$GITHUB_OUTPUT"
-
-          if [ "${DELETED_COUNT}" -gt 0 ]; then
-            echo "Tags in fork but not in upstream: ${DELETED_COUNT}"
-            cat /tmp/deleted_upstream_tags.txt
-          fi
-
-      - name: Checkout fork for manifest
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-        with:
-          sparse-checkout: FORK_MANIFEST.json
-          sparse-checkout-cone-mode: false
-          path: .fork-checkout
-
-      - name: Copy manifest to workspace root
-        run: cp .fork-checkout/FORK_MANIFEST.json FORK_MANIFEST.json 2>/dev/null || true
-
-      - name: Verify pinned tags against manifest
-        id: manifest-check
-        run: bash .shared-workflows/scripts/sync-tags/verify-pinned-tags.sh
-
-      - name: Create alerts for manifest drift
-        if: steps.manifest-check.outputs.drift_count != '0'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DRIFT_DATA: ${{ steps.manifest-check.outputs.drift_details }}
-        run: bash .shared-workflows/scripts/sync-tags/create-drift-alerts.sh
-
-      - name: Create issues for new tags
-        if: steps.new-tags.outputs.new_tag_count != '0'
-        id: create-issues
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
-          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
-        run: bash .shared-workflows/scripts/sync-tags/create-new-tag-issues.sh
-
+      # Security alerts run before the (capped, possibly large) new-tag issue
+      # step, so a problem there can never suppress a mutation or deletion alert.
+      # The alert scripts exit 1 when an alert could not be created, so the run
+      # ends red; every later step uses !cancelled() so it still runs after a
+      # failed alert step, and is gated on the outcome of the step whose data it
+      # needs, so it never acts on missing data.
       - name: Create alerts for tag mutations
-        if: steps.mutations.outputs.mutation_count != '0'
+        id: mutation-alerts
+        if: ${{ !cancelled() && steps.mutations.outcome == 'success' && steps.mutations.outputs.mutation_count != '0' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MUTATED_DATA: ${{ steps.mutations.outputs.mutated_tags }}
@@ -122,25 +91,92 @@ jobs:
         run: bash .shared-workflows/scripts/sync-tags/create-mutation-alerts.sh
 
       - name: Create alerts for tag deletions
-        if: steps.deletions.outputs.deletion_count != '0'
+        id: deletion-alerts
+        if: ${{ !cancelled() && steps.deletions.outcome == 'success' && steps.deletions.outputs.deletion_count != '0' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
           UPSTREAM_REPO: ${{ inputs.upstream_repo }}
         run: bash .shared-workflows/scripts/sync-tags/create-deletion-alerts.sh
 
+      - name: Checkout fork for manifest
+        id: manifest-checkout
+        if: ${{ !cancelled() && steps.fork-tags.outcome == 'success' }}
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          sparse-checkout: FORK_MANIFEST.json
+          sparse-checkout-cone-mode: false
+          path: .fork-checkout
+
+      - name: Copy manifest to workspace root
+        if: ${{ !cancelled() && steps.fork-tags.outcome == 'success' && steps.manifest-checkout.outcome == 'success' }}
+        run: cp .fork-checkout/FORK_MANIFEST.json FORK_MANIFEST.json 2>/dev/null || true
+
+      - name: Verify pinned tags against manifest
+        id: manifest-check
+        if: ${{ !cancelled() && steps.fork-tags.outcome == 'success' && steps.manifest-checkout.outcome == 'success' }}
+        run: bash .shared-workflows/scripts/sync-tags/verify-pinned-tags.sh
+
+      - name: Create alerts for manifest drift
+        id: drift-alerts
+        if: ${{ !cancelled() && steps.manifest-check.outcome == 'success' && steps.manifest-check.outputs.drift_count != '0' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRIFT_DATA: ${{ steps.manifest-check.outputs.drift_details }}
+        run: bash .shared-workflows/scripts/sync-tags/create-drift-alerts.sh
+
+      - name: Create issues for new tags
+        if: ${{ !cancelled() && steps.new-tags.outcome == 'success' && steps.new-tags.outputs.new_tag_count != '0' }}
+        id: create-issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_OWNER: ${{ inputs.upstream_owner }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+        run: bash .shared-workflows/scripts/sync-tags/create-new-tag-issues.sh
+
       - name: Summary
+        if: ${{ !cancelled() }}
         env:
           NEW_TAG_COUNT: ${{ steps.new-tags.outputs.new_tag_count }}
+          NEW_TAGS_OUTCOME: ${{ steps.new-tags.outcome }}
           MUTATION_COUNT: ${{ steps.mutations.outputs.mutation_count }}
+          MUTATIONS_OUTCOME: ${{ steps.mutations.outcome }}
           DELETION_COUNT: ${{ steps.deletions.outputs.deletion_count }}
+          DELETIONS_OUTCOME: ${{ steps.deletions.outcome }}
           DRIFT_COUNT: ${{ steps.manifest-check.outputs.drift_count }}
+          MANIFEST_CHECK_OUTCOME: ${{ steps.manifest-check.outcome }}
           ISSUES_CREATED: ${{ steps.create-issues.outputs.issues_created }}
+          NEW_TAGS_DEFERRED: ${{ steps.create-issues.outputs.new_tags_deferred }}
+          NEW_TAGS_DEFERRED_REASON: ${{ steps.create-issues.outputs.new_tags_deferred_reason }}
+          MUTATION_ALERTS_CREATED: ${{ steps.mutation-alerts.outputs.alerts_created }}
+          MUTATION_ALERTS_DEFERRED: ${{ steps.mutation-alerts.outputs.alerts_deferred }}
+          MUTATION_ALERTS_REASON: ${{ steps.mutation-alerts.outputs.alerts_deferred_reason }}
+          DELETION_ALERTS_CREATED: ${{ steps.deletion-alerts.outputs.alerts_created }}
+          DELETION_ALERTS_DEFERRED: ${{ steps.deletion-alerts.outputs.alerts_deferred }}
+          DELETION_ALERTS_REASON: ${{ steps.deletion-alerts.outputs.alerts_deferred_reason }}
+          DRIFT_ALERTS_CREATED: ${{ steps.drift-alerts.outputs.alerts_created }}
+          DRIFT_ALERTS_DEFERRED: ${{ steps.drift-alerts.outputs.alerts_deferred }}
+          DRIFT_ALERTS_REASON: ${{ steps.drift-alerts.outputs.alerts_deferred_reason }}
         run: |
+          # count_or_na <outcome> <count>: the count only if that check ran and succeeded
+          count_or_na() {
+            if [ "$1" = "success" ]; then echo "${2:-0}"; else echo "N/A"; fi
+          }
+          # counts <label> <created> <deferred> <reason>
+          counts() {
+            local text="- **$1:** created ${2:-0}, deferred ${3:-0}"
+            if [ -n "$4" ]; then text="${text} ($4)"; fi
+            echo "${text}" >> "$GITHUB_STEP_SUMMARY"
+          }
           echo "## Sync Tags Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **New tags found:** ${NEW_TAG_COUNT:-0}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Tag mutations detected:** ${MUTATION_COUNT:-0}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Tag deletions detected:** ${DELETION_COUNT:-0}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Pinned tag drift detected:** ${DRIFT_COUNT:-N/A}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **New tags found:** $(count_or_na "${NEW_TAGS_OUTCOME}" "${NEW_TAG_COUNT}")" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Tag mutations detected:** $(count_or_na "${MUTATIONS_OUTCOME}" "${MUTATION_COUNT}")" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Tag deletions detected:** $(count_or_na "${DELETIONS_OUTCOME}" "${DELETION_COUNT}")" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Pinned tag drift detected:** $(count_or_na "${MANIFEST_CHECK_OUTCOME}" "${DRIFT_COUNT}")" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Issues created:** ${ISSUES_CREATED:-0}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **New tags left for later runs:** ${NEW_TAGS_DEFERRED:-0}" >> "$GITHUB_STEP_SUMMARY"
+          counts "Mutation alerts" "${MUTATION_ALERTS_CREATED}" "${MUTATION_ALERTS_DEFERRED}" "${MUTATION_ALERTS_REASON}"
+          counts "Deletion notices" "${DELETION_ALERTS_CREATED}" "${DELETION_ALERTS_DEFERRED}" "${DELETION_ALERTS_REASON}"
+          counts "Drift alerts" "${DRIFT_ALERTS_CREATED}" "${DRIFT_ALERTS_DEFERRED}" "${DRIFT_ALERTS_REASON}"
+          counts "New-tag issues" "${ISSUES_CREATED}" "${NEW_TAGS_DEFERRED}" "${NEW_TAGS_DEFERRED_REASON}"
